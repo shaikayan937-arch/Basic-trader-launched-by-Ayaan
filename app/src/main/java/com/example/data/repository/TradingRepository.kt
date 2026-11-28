@@ -1,23 +1,35 @@
 package com.example.data.repository
 
 import com.example.data.AcademyCatalog
-import com.example.data.local.AccountEntity
-import com.example.data.local.HoldingEntity
-import com.example.data.local.TradeRecordEntity
-import com.example.data.local.TradingDao
 import com.example.data.network.IndianMarketService
+import com.example.data.remote.HoldingDoc
+import com.example.data.remote.OperationType
+import com.example.data.remote.TradeRecordDoc
+import com.example.data.remote.UserAccountDoc
+import com.example.data.remote.handleFirestoreError
 import com.example.model.MarketIndex
 import com.example.model.MarketNewsItem
 import com.example.model.RiskMode
 import com.example.model.StockCandle
 import com.example.model.StockQuote
 import com.example.model.TradeRecordUi
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.snapshots
 import java.util.Calendar
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,9 +37,11 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.tasks.await
 
 data class TradeExecutionResult(
     val success: Boolean,
@@ -35,8 +49,9 @@ data class TradeExecutionResult(
 )
 
 class TradingRepository(
-    private val dao: TradingDao,
-    private val marketService: IndianMarketService
+    private val db: FirebaseFirestore,
+    private val marketService: IndianMarketService,
+    private val auth: FirebaseAuth = Firebase.auth
 ) {
     companion object {
         const val STARTING_BALANCE_USD = 10_000.0
@@ -69,32 +84,125 @@ class TradingRepository(
     private val _autoTradeAlerts = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val autoTradeAlerts: SharedFlow<String> = _autoTradeAlerts.asSharedFlow()
 
-    val accountFlow: Flow<AccountEntity> = dao.observeAccount().map {
-        it ?: AccountEntity(cashBalanceUsd = STARTING_BALANCE_USD)
+    private fun requireUserId(): String {
+        return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
     }
 
-    val holdingsFlow: Flow<List<HoldingEntity>> = dao.observeHoldings()
-
-    val tradeHistoryFlow: Flow<List<TradeRecordUi>> = dao.observeTradeHistory().map { list ->
-        list.map {
-            TradeRecordUi(
-                id = it.id,
-                symbol = it.symbol,
-                actionType = it.actionType,
-                shares = it.shares,
-                priceUsd = it.priceUsd,
-                totalUsd = it.totalUsd,
-                leverage = it.leverage,
-                pnlUsd = it.pnlUsd,
-                note = it.note,
-                timestampMs = it.timestampMs
-            )
-        }
+    fun observeAccount(userId: String): Flow<UserAccountDoc> {
+        val path = "users/$userId"
+        return db.collection("users").document(userId)
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObject(
+                    UserAccountDoc::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ) ?: UserAccountDoc(userId = userId, cashBalanceUsd = STARTING_BALANCE_USD)
+            }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val exceptionToLog = firestoreError ?: (error as? Exception)
+                if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                    handleFirestoreError(exceptionToLog, OperationType.GET, path)
+                }
+                throw error
+            }
     }
 
-    suspend fun ensureInitialized() {
-        if (dao.getAccountOnce() == null) {
-            dao.upsertAccount(AccountEntity(cashBalanceUsd = STARTING_BALANCE_USD))
+    fun observeHoldings(userId: String): Flow<List<HoldingDoc>> {
+        val path = "users/$userId/holdings"
+        return db.collection("users").document(userId).collection("holdings")
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObjects(
+                    HoldingDoc::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+            }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val exceptionToLog = firestoreError ?: (error as? Exception)
+                if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                    handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                }
+                throw error
+            }
+    }
+
+    fun observeTradeHistory(userId: String): Flow<List<TradeRecordUi>> {
+        val path = "users/$userId/trades"
+        return db.collection("users").document(userId).collection("trades")
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(100)
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObjects(
+                    TradeRecordDoc::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ).map { doc ->
+                    TradeRecordUi(
+                        id = doc.id,
+                        symbol = doc.symbol,
+                        actionType = doc.actionType,
+                        shares = doc.shares,
+                        priceUsd = doc.priceUsd,
+                        totalUsd = doc.totalUsd,
+                        leverage = doc.leverage.toInt().coerceIn(1, 5),
+                        pnlUsd = doc.pnlUsd,
+                        note = doc.note,
+                        timestampMs = doc.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+                    )
+                }
+            }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val exceptionToLog = firestoreError ?: (error as? Exception)
+                if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                    handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                }
+                throw error
+            }
+    }
+
+    suspend fun ensureAccountInitialized(userId: String): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            val userRef = db.collection("users").document(uid)
+            val existing = userRef.get().await()
+            if (!existing.exists()) {
+                val rawName = auth.currentUser?.displayName?.trim().orEmpty()
+                val safeName = if (rawName.isBlank()) "Trader" else rawName.take(80)
+                val payload = mapOf(
+                    "userId" to uid,
+                    "displayName" to safeName,
+                    "cashBalanceUsd" to STARTING_BALANCE_USD,
+                    "openMarket24x7" to true,
+                    "highRiskMode" to true,
+                    "xp" to 0L,
+                    "completedLessonIds" to emptyList<String>(),
+                    "claimedQuizIds" to emptyList<String>(),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                userRef.set(payload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
         }
     }
 
@@ -152,7 +260,8 @@ class TradingRepository(
                         existing.copy(usdToInrRate = fx)
                     }
                 }
-                _liveDataStatus.value = "LIVE NSE (${snapshot.liveSymbolCount}/${currentList.size}) • ₹${String.format("%.1f", fx)}/$"
+                _liveDataStatus.value =
+                    "LIVE NSE (${snapshot.liveSymbolCount}/${currentList.size}) • ₹${String.format("%.1f", fx)}/$"
             } else {
                 _liveDataStatus.value = "LIVE STREAM (SIMULATED)"
             }
@@ -163,9 +272,10 @@ class TradingRepository(
         }
     }
 
-    suspend fun simulateMarketTick() {
-        val account = dao.getAccountOnce() ?: AccountEntity(cashBalanceUsd = STARTING_BALANCE_USD)
-        val isOpen = account.is24x7MarketOpen || isScheduledMarketOpen()
+    suspend fun simulateMarketTick(userId: String) {
+        if (auth.currentUser?.uid != userId) return
+        val account = getAccountSnapshot(userId) ?: return
+        val isOpen = account.openMarket24x7 || isScheduledMarketOpen()
         if (!isOpen) return
 
         tickCounter++
@@ -194,7 +304,7 @@ class TradingRepository(
             val nextPrice = max(0.50, prevPrice * (1.0 + totalPct))
             avgMove += totalPct
 
-            val wickExtra = absOrSmall(totalPct) * 0.45
+            val wickExtra = abs(totalPct).coerceAtLeast(0.002) * 0.45
             val newCandle = StockCandle(
                 open = prevPrice,
                 high = max(prevPrice, nextPrice) * (1.0 + wickExtra),
@@ -203,12 +313,11 @@ class TradingRepository(
                 timestampMs = nowMs
             )
 
-            val nextCandles = (stock.candles + newCandle).takeLast(32)
             stock.copy(
                 priceUsd = nextPrice,
                 dayHighUsd = max(stock.dayHighUsd, nextPrice),
                 dayLowUsd = min(stock.dayLowUsd, nextPrice),
-                candles = nextCandles
+                candles = (stock.candles + newCandle).takeLast(32)
             )
         }
 
@@ -220,27 +329,51 @@ class TradingRepository(
             idx.copy(value = max(1000.0, idx.value * (1.0 + drift)))
         }
 
-        checkAutomatedRiskTriggers(updatedStocks)
+        checkAutomatedRiskTriggers(userId, updatedStocks)
     }
 
-    private suspend fun checkAutomatedRiskTriggers(latestStocks: List<StockQuote>) {
-        tradeMutex.withLock {
-            val holdings = dao.getHoldingsOnce()
-            if (holdings.isEmpty()) return
+    private suspend fun getAccountSnapshot(userId: String): UserAccountDoc? {
+        return try {
+            db.collection("users").document(userId).get().await()
+                .toObject(UserAccountDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "users/$userId")
+            null
+        }
+    }
 
-            var account = dao.getAccountOnce() ?: return
+    private suspend fun checkAutomatedRiskTriggers(userId: String, latestStocks: List<StockQuote>) {
+        tradeMutex.withLock {
+            if (auth.currentUser?.uid != userId) return
+            val holdingsPath = "users/$userId/holdings"
+            val holdings = try {
+                db.collection("users").document(userId).collection("holdings")
+                    .get().await()
+                    .toObjects(HoldingDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.LIST, holdingsPath)
+                return
+            }
+
+            if (holdings.isEmpty()) return
+            var account = getAccountSnapshot(userId) ?: return
             val stockMap = latestStocks.associateBy { it.symbol }
 
             for (holding in holdings) {
                 val stock = stockMap[holding.symbol] ?: continue
                 val currentPrice = stock.priceUsd
+                val lev = holding.leverage.toInt().coerceIn(1, 5)
                 val pnl = holding.shares * (currentPrice - holding.avgCostUsd)
                 val returnOnMarginPct = if (holding.marginUsedUsd > 0.0) {
                     (pnl / holding.marginUsedUsd) * 100.0
                 } else 0.0
 
-                val liqPrice = if (holding.leverage > 1) {
-                    max(0.01, holding.avgCostUsd * (1.0 - (0.85 / holding.leverage)))
+                val liqPrice = if (lev > 1) {
+                    max(0.01, holding.avgCostUsd * (1.0 - (0.85 / lev)))
                 } else null
 
                 val triggerAction: String? = when {
@@ -251,275 +384,457 @@ class TradingRepository(
                 }
 
                 if (triggerAction != null) {
-                    val returnedCash = if (triggerAction == "LIQUIDATED") {
-                        0.0
-                    } else {
-                        max(0.0, holding.marginUsedUsd + pnl)
-                    }
-                    account = account.copy(cashBalanceUsd = account.cashBalanceUsd + returnedCash)
-                    dao.upsertAccount(account)
-                    dao.deleteHoldingBySymbol(holding.symbol)
-                    dao.insertTradeRecord(
-                        TradeRecordEntity(
-                            symbol = holding.symbol,
-                            actionType = triggerAction,
-                            shares = holding.shares,
-                            priceUsd = currentPrice,
-                            totalUsd = holding.shares * currentPrice,
-                            leverage = holding.leverage,
-                            pnlUsd = if (triggerAction == "LIQUIDATED") -holding.marginUsedUsd else pnl,
-                            note = when (triggerAction) {
-                                "LIQUIDATED" -> "${holding.leverage}x margin wiped out at $${fmt(currentPrice)}"
-                                "STOP_LOSS" -> "Auto Stop-Loss hit (${holding.stopLossPct?.toInt()}%)"
-                                else -> "Target Take-Profit hit (+${holding.takeProfitPct?.toInt()}%)"
-                            },
-                            timestampMs = System.currentTimeMillis()
+                    val returnedCash = if (triggerAction == "LIQUIDATED") 0.0 else max(0.0, holding.marginUsedUsd + pnl)
+                    val newCash = (account.cashBalanceUsd + returnedCash).coerceIn(0.0, 100_000_000.0)
+                    val noteText = when (triggerAction) {
+                        "LIQUIDATED" -> "${lev}x margin wiped out at $${fmt(currentPrice)}"
+                        "STOP_LOSS" -> "Auto Stop-Loss hit (${holding.stopLossPct?.toInt()}%)"
+                        else -> "Target Take-Profit hit (+${holding.takeProfitPct?.toInt()}%)"
+                    }.take(200)
+
+                    try {
+                        val batch = db.batch()
+                        val userRef = db.collection("users").document(userId)
+                        val holdingRef = userRef.collection("holdings").document(holding.symbol)
+                        val tradeRef = userRef.collection("trades").document()
+
+                        batch.update(
+                            userRef,
+                            mapOf(
+                                "cashBalanceUsd" to newCash,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
                         )
-                    )
-                    val alertMsg = when (triggerAction) {
-                        "LIQUIDATED" -> "LIQUIDATED: ${holding.symbol} (${holding.leverage}x) hit margin call!"
-                        "STOP_LOSS" -> "Stop-Loss triggered on ${holding.symbol} (${formatSignedUsd(pnl)})"
-                        else -> "Take-Profit hit on ${holding.symbol} (${formatSignedUsd(pnl)})!"
+                        batch.delete(holdingRef)
+                        batch.set(
+                            tradeRef,
+                            mapOf(
+                                "userId" to userId,
+                                "symbol" to holding.symbol,
+                                "actionType" to triggerAction,
+                                "shares" to holding.shares,
+                                "priceUsd" to currentPrice,
+                                "totalUsd" to (holding.shares * currentPrice),
+                                "leverage" to lev.toLong(),
+                                "pnlUsd" to (if (triggerAction == "LIQUIDATED") -holding.marginUsedUsd else pnl),
+                                "note" to noteText,
+                                "createdAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                        batch.commit().await()
+                        account = account.copy(cashBalanceUsd = newCash)
+
+                        val alertMsg = when (triggerAction) {
+                            "LIQUIDATED" -> "LIQUIDATED: ${holding.symbol} (${lev}x) hit margin call!"
+                            "STOP_LOSS" -> "Stop-Loss triggered on ${holding.symbol} (${formatSignedUsd(pnl)})"
+                            else -> "Take-Profit hit on ${holding.symbol} (${formatSignedUsd(pnl)})!"
+                        }
+                        _autoTradeAlerts.tryEmit(alertMsg)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        handleFirestoreError(e, OperationType.WRITE, "users/$userId")
                     }
-                    _autoTradeAlerts.tryEmit(alertMsg)
                 }
             }
         }
     }
 
     suspend fun executeBuy(
+        userId: String,
         symbol: String,
         marginAmountUsd: Double,
         leverage: Int,
         stopLossPct: Double?,
         takeProfitPct: Double?
-    ): TradeExecutionResult = tradeMutex.withLock {
-        val account = dao.getAccountOnce() ?: AccountEntity(cashBalanceUsd = STARTING_BALANCE_USD)
-        val isOpen = account.is24x7MarketOpen || isScheduledMarketOpen()
-        if (!isOpen) {
-            return TradeExecutionResult(
-                false,
-                "Market closed (Regular: 9:30 AM – 9:30 PM). Turn ON 24/7 Open Market to trade anytime!"
+    ): Result<TradeExecutionResult> = tradeMutex.withLock {
+        val docPath = "users/$userId/holdings/$symbol"
+        try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            require(symbol.isNotBlank() && symbol.length <= 20) { "Invalid symbol." }
+
+            val account = getAccountSnapshot(uid)
+                ?: return Result.success(TradeExecutionResult(false, "Account is still loading."))
+            val isOpen = account.openMarket24x7 || isScheduledMarketOpen()
+            if (!isOpen) {
+                return Result.success(
+                    TradeExecutionResult(
+                        false,
+                        "Market closed (Regular: 9:30 AM – 9:30 PM). Turn ON 24/7 Open Market to trade anytime!"
+                    )
+                )
+            }
+            val stock = _stocks.value.firstOrNull { it.symbol == symbol }
+                ?: return Result.success(TradeExecutionResult(false, "Stock not found."))
+
+            if (marginAmountUsd <= 0.0 || marginAmountUsd > account.cashBalanceUsd + 0.01) {
+                return Result.success(TradeExecutionResult(false, "Insufficient fake cash balance."))
+            }
+
+            val actualMargin = min(marginAmountUsd, account.cashBalanceUsd)
+            if (actualMargin <= 0.0) {
+                return Result.success(TradeExecutionResult(false, "Invalid trade amount."))
+            }
+            val safeLeverage = leverage.coerceIn(1, 5)
+            val notionalUsd = actualMargin * safeLeverage
+            val sharesBought = notionalUsd / stock.priceUsd
+
+            val userRef = db.collection("users").document(uid)
+            val holdingRef = userRef.collection("holdings").document(symbol)
+            val tradeRef = userRef.collection("trades").document()
+
+            val existing = holdingRef.get().await()
+                .toObject(HoldingDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+
+            val batch = db.batch()
+            val newCash = max(0.0, account.cashBalanceUsd - actualMargin)
+            batch.update(
+                userRef,
+                mapOf(
+                    "cashBalanceUsd" to newCash,
+                    "xp" to (account.xp + 15L).coerceAtMost(1_000_000L),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
             )
+
+            if (existing != null) {
+                val totalShares = existing.shares + sharesBought
+                val totalMargin = existing.marginUsedUsd + actualMargin
+                val totalNotional = (existing.shares * existing.avgCostUsd) + notionalUsd
+                val blendedAvgCost = totalNotional / totalShares
+                val effectiveLev = (totalNotional / totalMargin).roundToInt().coerceIn(1, 5)
+                val finalSl = stopLossPct ?: existing.stopLossPct
+                val finalTp = takeProfitPct ?: existing.takeProfitPct
+
+                val updateMap = mutableMapOf<String, Any?>(
+                    "shares" to totalShares,
+                    "avgCostUsd" to blendedAvgCost,
+                    "leverage" to effectiveLev.toLong(),
+                    "marginUsedUsd" to totalMargin,
+                    "stopLossPct" to finalSl,
+                    "takeProfitPct" to finalTp,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                batch.update(holdingRef, updateMap)
+            } else {
+                val createMap = mutableMapOf<String, Any?>(
+                    "userId" to uid,
+                    "symbol" to symbol,
+                    "shares" to sharesBought,
+                    "avgCostUsd" to stock.priceUsd,
+                    "leverage" to safeLeverage.toLong(),
+                    "marginUsedUsd" to actualMargin,
+                    "stopLossPct" to stopLossPct,
+                    "takeProfitPct" to takeProfitPct,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                batch.set(holdingRef, createMap)
+            }
+
+            val noteText = buildString {
+                append("${safeLeverage}x Margin $${fmt(actualMargin)}")
+                if (stopLossPct != null) append(" • SL -${stopLossPct.toInt()}%")
+                if (takeProfitPct != null) append(" • TP +${takeProfitPct.toInt()}%")
+            }.take(200)
+
+            batch.set(
+                tradeRef,
+                mapOf(
+                    "userId" to uid,
+                    "symbol" to symbol,
+                    "actionType" to "BUY",
+                    "shares" to sharesBought,
+                    "priceUsd" to stock.priceUsd,
+                    "totalUsd" to notionalUsd,
+                    "leverage" to safeLeverage.toLong(),
+                    "pnlUsd" to 0.0,
+                    "note" to noteText,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+
+            batch.commit().await()
+            Result.success(
+                TradeExecutionResult(
+                    true,
+                    "Bought ${String.format("%.2f", sharesBought)} $symbol (${safeLeverage}x) at $${fmt(stock.priceUsd)}"
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
         }
-        val stock = _stocks.value.firstOrNull { it.symbol == symbol }
-            ?: return TradeExecutionResult(false, "Stock not found.")
-
-        if (marginAmountUsd <= 0.0 || marginAmountUsd > account.cashBalanceUsd + 0.01) {
-            return TradeExecutionResult(false, "Insufficient fake cash balance.")
-        }
-
-        val actualMargin = min(marginAmountUsd, account.cashBalanceUsd)
-        val safeLeverage = leverage.coerceIn(1, 5)
-        val notionalUsd = actualMargin * safeLeverage
-        val sharesBought = notionalUsd / stock.priceUsd
-
-        val existing = dao.getHoldingBySymbol(symbol)
-        val updatedHolding = if (existing != null) {
-            val totalShares = existing.shares + sharesBought
-            val totalMargin = existing.marginUsedUsd + actualMargin
-            val totalNotional = (existing.shares * existing.avgCostUsd) + notionalUsd
-            val blendedAvgCost = totalNotional / totalShares
-            val effectiveLev = (totalNotional / totalMargin).roundToInt().coerceIn(1, 5)
-            HoldingEntity(
-                symbol = symbol,
-                shares = totalShares,
-                avgCostUsd = blendedAvgCost,
-                leverage = effectiveLev,
-                marginUsedUsd = totalMargin,
-                stopLossPct = stopLossPct ?: existing.stopLossPct,
-                takeProfitPct = takeProfitPct ?: existing.takeProfitPct
-            )
-        } else {
-            HoldingEntity(
-                symbol = symbol,
-                shares = sharesBought,
-                avgCostUsd = stock.priceUsd,
-                leverage = safeLeverage,
-                marginUsedUsd = actualMargin,
-                stopLossPct = stopLossPct,
-                takeProfitPct = takeProfitPct
-            )
-        }
-
-        dao.upsertAccount(
-            account.copy(
-                cashBalanceUsd = max(0.0, account.cashBalanceUsd - actualMargin),
-                xp = account.xp + 15
-            )
-        )
-        dao.upsertHolding(updatedHolding)
-        dao.insertTradeRecord(
-            TradeRecordEntity(
-                symbol = symbol,
-                actionType = "BUY",
-                shares = sharesBought,
-                priceUsd = stock.priceUsd,
-                totalUsd = notionalUsd,
-                leverage = safeLeverage,
-                pnlUsd = 0.0,
-                note = buildString {
-                    append("${safeLeverage}x Margin $${fmt(actualMargin)}")
-                    if (stopLossPct != null) append(" • SL -${stopLossPct.toInt()}%")
-                    if (takeProfitPct != null) append(" • TP +${takeProfitPct.toInt()}%")
-                },
-                timestampMs = System.currentTimeMillis()
-            )
-        )
-
-        TradeExecutionResult(
-            true,
-            "Bought ${String.format("%.2f", sharesBought)} $symbol (${safeLeverage}x) at $${fmt(stock.priceUsd)}"
-        )
     }
 
     suspend fun executeSell(
+        userId: String,
         symbol: String,
         dollarAmountUsd: Double,
         sellAll: Boolean = false
-    ): TradeExecutionResult = tradeMutex.withLock {
-        val account = dao.getAccountOnce() ?: AccountEntity(cashBalanceUsd = STARTING_BALANCE_USD)
-        val isOpen = account.is24x7MarketOpen || isScheduledMarketOpen()
-        if (!isOpen) {
-            return TradeExecutionResult(
-                false,
-                "Market closed (Regular: 9:30 AM – 9:30 PM). Turn ON 24/7 Open Market to trade anytime!"
-            )
-        }
+    ): Result<TradeExecutionResult> = tradeMutex.withLock {
+        val docPath = "users/$userId/holdings/$symbol"
+        try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
 
-        val holding = dao.getHoldingBySymbol(symbol)
-            ?: return TradeExecutionResult(false, "You do not own $symbol.")
-        val stock = _stocks.value.firstOrNull { it.symbol == symbol }
-            ?: return TradeExecutionResult(false, "Stock not found.")
+            val account = getAccountSnapshot(uid)
+                ?: return Result.success(TradeExecutionResult(false, "Account is still loading."))
+            val isOpen = account.openMarket24x7 || isScheduledMarketOpen()
+            if (!isOpen) {
+                return Result.success(
+                    TradeExecutionResult(
+                        false,
+                        "Market closed (Regular: 9:30 AM – 9:30 PM). Turn ON 24/7 Open Market to trade anytime!"
+                    )
+                )
+            }
 
-        val currentPositionValue = holding.shares * stock.priceUsd
-        val fraction = if (sellAll) {
-            1.0
-        } else {
-            if (dollarAmountUsd <= 0.0) return TradeExecutionResult(false, "Enter a valid USD amount.")
-            (dollarAmountUsd / currentPositionValue).coerceAtMost(1.0)
-        }
+            val userRef = db.collection("users").document(uid)
+            val holdingRef = userRef.collection("holdings").document(symbol)
+            val holding = holdingRef.get().await()
+                .toObject(HoldingDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                ?: return Result.success(TradeExecutionResult(false, "You do not own $symbol."))
 
-        val sharesSold = holding.shares * fraction
-        val marginReleased = holding.marginUsedUsd * fraction
-        val pnl = sharesSold * (stock.priceUsd - holding.avgCostUsd)
-        val cashReturned = max(0.0, marginReleased + pnl)
+            val stock = _stocks.value.firstOrNull { it.symbol == symbol }
+                ?: return Result.success(TradeExecutionResult(false, "Stock not found."))
 
-        val remainingShares = holding.shares - sharesSold
-        if (remainingShares < 0.0005 || sellAll || fraction >= 0.999) {
-            dao.deleteHoldingBySymbol(symbol)
-        } else {
-            dao.upsertHolding(
-                holding.copy(
-                    shares = remainingShares,
-                    marginUsedUsd = max(0.0, holding.marginUsedUsd - marginReleased)
+            val currentPositionValue = holding.shares * stock.priceUsd
+            val fraction = if (sellAll) {
+                1.0
+            } else {
+                if (dollarAmountUsd <= 0.0) {
+                    return Result.success(TradeExecutionResult(false, "Enter a valid USD amount."))
+                }
+                (dollarAmountUsd / currentPositionValue).coerceAtMost(1.0)
+            }
+
+            val sharesSold = holding.shares * fraction
+            val marginReleased = holding.marginUsedUsd * fraction
+            val pnl = sharesSold * (stock.priceUsd - holding.avgCostUsd)
+            val cashReturned = max(0.0, marginReleased + pnl)
+            val remainingShares = holding.shares - sharesSold
+            val remainingMargin = max(0.0, holding.marginUsedUsd - marginReleased)
+
+            val batch = db.batch()
+            val newCash = (account.cashBalanceUsd + cashReturned).coerceIn(0.0, 100_000_000.0)
+            val earnedXp = if (pnl > 0) 25L else 10L
+            batch.update(
+                userRef,
+                mapOf(
+                    "cashBalanceUsd" to newCash,
+                    "xp" to (account.xp + earnedXp).coerceAtMost(1_000_000L),
+                    "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-        }
 
-        dao.upsertAccount(
-            account.copy(
-                cashBalanceUsd = account.cashBalanceUsd + cashReturned,
-                xp = account.xp + if (pnl > 0) 25 else 10
-            )
-        )
-        dao.insertTradeRecord(
-            TradeRecordEntity(
-                symbol = symbol,
-                actionType = "SELL",
-                shares = sharesSold,
-                priceUsd = stock.priceUsd,
-                totalUsd = sharesSold * stock.priceUsd,
-                leverage = holding.leverage,
-                pnlUsd = pnl,
-                note = "Closed ${if (sellAll) "100%" else "${(fraction * 100).roundToInt()}%"} • ${holding.leverage}x",
-                timestampMs = System.currentTimeMillis()
-            )
-        )
+            if (remainingShares < 0.0005 || remainingMargin <= 0.01 || sellAll || fraction >= 0.999) {
+                batch.delete(holdingRef)
+            } else {
+                batch.update(
+                    holdingRef,
+                    mapOf(
+                        "shares" to remainingShares,
+                        "marginUsedUsd" to remainingMargin,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
 
-        TradeExecutionResult(
-            true,
-            "Sold ${String.format("%.2f", sharesSold)} $symbol • P&L: ${formatSignedUsd(pnl)}"
-        )
-    }
-
-    suspend fun toggle24x7Market(enabled: Boolean) {
-        val current = dao.getAccountOnce() ?: AccountEntity(cashBalanceUsd = STARTING_BALANCE_USD)
-        dao.upsertAccount(current.copy(is24x7MarketOpen = enabled))
-    }
-
-    suspend fun toggleHighRiskMode(enabled: Boolean) {
-        val current = dao.getAccountOnce() ?: AccountEntity(cashBalanceUsd = STARTING_BALANCE_USD)
-        dao.upsertAccount(current.copy(highRiskMode = enabled))
-    }
-
-    suspend fun markLessonCompleted(lessonId: String, xpReward: Int) {
-        val current = dao.getAccountOnce() ?: AccountEntity(cashBalanceUsd = STARTING_BALANCE_USD)
-        val existing = current.completedLessonsCsv.split(",").filter { it.isNotBlank() }.toMutableSet()
-        if (existing.add(lessonId)) {
-            dao.upsertAccount(
-                current.copy(
-                    completedLessonsCsv = existing.joinToString(","),
-                    xp = current.xp + xpReward
+            val tradeRef = userRef.collection("trades").document()
+            batch.set(
+                tradeRef,
+                mapOf(
+                    "userId" to uid,
+                    "symbol" to symbol,
+                    "actionType" to "SELL",
+                    "shares" to sharesSold,
+                    "priceUsd" to stock.priceUsd,
+                    "totalUsd" to (sharesSold * stock.priceUsd),
+                    "leverage" to holding.leverage.coerceIn(1L, 5L),
+                    "pnlUsd" to pnl,
+                    "note" to "Closed ${if (sellAll) "100%" else "${(fraction * 100).roundToInt()}%"} • ${holding.leverage}x",
+                    "createdAt" to FieldValue.serverTimestamp()
                 )
             )
+
+            batch.commit().await()
+            Result.success(
+                TradeExecutionResult(
+                    true,
+                    "Sold ${String.format("%.2f", sharesSold)} $symbol • P&L: ${formatSignedUsd(pnl)}"
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
         }
     }
 
-    suspend fun claimQuizReward(questionId: String): TradeExecutionResult {
-        val question = AcademyCatalog.quizQuestions.firstOrNull { it.id == questionId }
-            ?: return TradeExecutionResult(false, "Question not found.")
-        val current = dao.getAccountOnce() ?: AccountEntity(cashBalanceUsd = STARTING_BALANCE_USD)
-        val claimed = current.claimedQuizIdsCsv.split(",").filter { it.isNotBlank() }.toMutableSet()
-        if (!claimed.add(questionId)) {
-            return TradeExecutionResult(true, "Correct! Bonus already claimed for this question.")
+    suspend fun toggle24x7Market(userId: String, enabled: Boolean): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            db.collection("users").document(uid).update(
+                mapOf(
+                    "openMarket24x7" to enabled,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
         }
-
-        dao.upsertAccount(
-            current.copy(
-                cashBalanceUsd = current.cashBalanceUsd + question.cashRewardUsd,
-                xp = current.xp + question.xpReward,
-                claimedQuizIdsCsv = claimed.joinToString(",")
-            )
-        )
-        dao.insertTradeRecord(
-            TradeRecordEntity(
-                symbol = "ACADEMY",
-                actionType = "QUIZ_BONUS",
-                shares = 1.0,
-                priceUsd = question.cashRewardUsd,
-                totalUsd = question.cashRewardUsd,
-                leverage = 1,
-                pnlUsd = question.cashRewardUsd,
-                note = "Quiz reward (+$${question.cashRewardUsd.toInt()} Fake USD)",
-                timestampMs = System.currentTimeMillis()
-            )
-        )
-        return TradeExecutionResult(
-            true,
-            "Correct! +$${question.cashRewardUsd.toInt()} Fake USD & +${question.xpReward} XP added!"
-        )
     }
 
-    suspend fun resetWallet(): TradeExecutionResult = tradeMutex.withLock {
-        val current = dao.getAccountOnce() ?: AccountEntity(cashBalanceUsd = STARTING_BALANCE_USD)
-        dao.upsertAccount(
-            current.copy(
-                cashBalanceUsd = STARTING_BALANCE_USD
-            )
-        )
-        dao.clearAllHoldings()
-        dao.clearTradeHistory()
-        TradeExecutionResult(true, "Paper wallet reset to $10,000.00 Fake USD!")
+    suspend fun toggleHighRiskMode(userId: String, enabled: Boolean): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            db.collection("users").document(uid).update(
+                mapOf(
+                    "highRiskMode" to enabled,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
     }
 
-    private fun absOrSmall(v: Double): Double = kotlin.math.abs(v).coerceAtLeast(0.002)
+    suspend fun markLessonCompleted(userId: String, lessonId: String, xpReward: Int): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            val account = getAccountSnapshot(uid) ?: return Result.success(Unit)
+            val updatedLessons = (account.completedLessonIds + lessonId).distinct().take(20)
+            if (updatedLessons.size == account.completedLessonIds.size) {
+                return Result.success(Unit)
+            }
+            db.collection("users").document(uid).update(
+                mapOf(
+                    "completedLessonIds" to updatedLessons,
+                    "xp" to (account.xp + xpReward).coerceAtMost(1_000_000L),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun claimQuizReward(userId: String, questionId: String): Result<TradeExecutionResult> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            val question = AcademyCatalog.quizQuestions.firstOrNull { it.id == questionId }
+                ?: return Result.success(TradeExecutionResult(false, "Question not found."))
+            val account = getAccountSnapshot(uid)
+                ?: return Result.success(TradeExecutionResult(false, "Account is still loading."))
+
+            if (account.claimedQuizIds.contains(questionId)) {
+                return Result.success(TradeExecutionResult(true, "Correct! Bonus already claimed for this question."))
+            }
+
+            val updatedQuizzes = (account.claimedQuizIds + questionId).distinct().take(20)
+            val userRef = db.collection("users").document(uid)
+            val tradeRef = userRef.collection("trades").document()
+
+            val batch = db.batch()
+            batch.update(
+                userRef,
+                mapOf(
+                    "cashBalanceUsd" to (account.cashBalanceUsd + question.cashRewardUsd).coerceIn(0.0, 100_000_000.0),
+                    "xp" to (account.xp + question.xpReward).coerceAtMost(1_000_000L),
+                    "claimedQuizIds" to updatedQuizzes,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.set(
+                tradeRef,
+                mapOf(
+                    "userId" to uid,
+                    "symbol" to "ACADEMY",
+                    "actionType" to "QUIZ_BONUS",
+                    "shares" to 1.0,
+                    "priceUsd" to question.cashRewardUsd,
+                    "totalUsd" to question.cashRewardUsd,
+                    "leverage" to 1L,
+                    "pnlUsd" to question.cashRewardUsd,
+                    "note" to "Quiz reward (+$${question.cashRewardUsd.toInt()} Fake USD)",
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
+            Result.success(
+                TradeExecutionResult(
+                    true,
+                    "Correct! +$${question.cashRewardUsd.toInt()} Fake USD & +${question.xpReward} XP added!"
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun resetWallet(userId: String): Result<TradeExecutionResult> = tradeMutex.withLock {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            val userRef = db.collection("users").document(uid)
+            val holdingsSnap = userRef.collection("holdings").get().await()
+            val tradesSnap = userRef.collection("trades").get().await()
+
+            val batch = db.batch()
+            batch.update(
+                userRef,
+                mapOf(
+                    "cashBalanceUsd" to STARTING_BALANCE_USD,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            holdingsSnap.documents.forEach { batch.delete(it.reference) }
+            tradesSnap.documents.forEach { batch.delete(it.reference) }
+            batch.commit().await()
+
+            Result.success(TradeExecutionResult(true, "Paper wallet reset to $10,000.00 Fake USD!"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
 
     private fun fmt(v: Double): String = String.format("%.2f", v)
 
     private fun formatSignedUsd(v: Double): String {
         val sign = if (v >= 0) "+" else "-"
-        return "$sign$${String.format("%.2f", kotlin.math.abs(v))}"
+        return "$sign$${String.format("%.2f", abs(v))}"
     }
 
     private fun generateNewsCatalyst(): MarketNewsItem {

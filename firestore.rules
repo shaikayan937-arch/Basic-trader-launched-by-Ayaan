@@ -1,0 +1,200 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserAccount(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.displayName is string &&
+             data.displayName.size() >= 1 &&
+             data.displayName.size() <= 80 &&
+             data.cashBalanceUsd is number &&
+             data.cashBalanceUsd >= 0 &&
+             data.cashBalanceUsd <= 100000000 &&
+             data.openMarket24x7 is bool &&
+             data.highRiskMode is bool &&
+             data.xp is int &&
+             data.xp >= 0 &&
+             data.xp <= 1000000 &&
+             data.completedLessonIds is list &&
+             data.completedLessonIds.size() <= 20 &&
+             (data.completedLessonIds.size() == 0 || data.completedLessonIds[0] is string) &&
+             data.claimedQuizIds is list &&
+             data.claimedQuizIds.size() <= 20 &&
+             (data.claimedQuizIds.size() == 0 || data.claimedQuizIds[0] is string);
+    }
+
+    function isValidHolding(data, userId, symbolId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.symbol is string &&
+             data.symbol == symbolId &&
+             data.symbol.size() >= 1 &&
+             data.symbol.size() <= 20 &&
+             data.shares is number &&
+             data.shares > 0 &&
+             data.shares <= 10000000 &&
+             data.avgCostUsd is number &&
+             data.avgCostUsd > 0 &&
+             data.avgCostUsd <= 1000000 &&
+             data.leverage is int &&
+             data.leverage >= 1 &&
+             data.leverage <= 5 &&
+             data.marginUsedUsd is number &&
+             data.marginUsedUsd > 0 &&
+             data.marginUsedUsd <= 100000000 &&
+             (!('stopLossPct' in data) || (data.stopLossPct is number && data.stopLossPct > 0 && data.stopLossPct <= 100)) &&
+             (!('takeProfitPct' in data) || (data.takeProfitPct is number && data.takeProfitPct > 0 && data.takeProfitPct <= 500));
+    }
+
+    function isValidTradeRecord(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.symbol is string &&
+             data.symbol.size() >= 1 &&
+             data.symbol.size() <= 20 &&
+             data.actionType in ['BUY', 'SELL', 'STOP_LOSS', 'TAKE_PROFIT', 'LIQUIDATED', 'QUIZ_BONUS'] &&
+             data.shares is number &&
+             data.shares >= 0 &&
+             data.shares <= 10000000 &&
+             data.priceUsd is number &&
+             data.priceUsd >= 0 &&
+             data.priceUsd <= 1000000 &&
+             data.totalUsd is number &&
+             data.totalUsd >= 0 &&
+             data.totalUsd <= 100000000 &&
+             data.leverage is int &&
+             data.leverage >= 1 &&
+             data.leverage <= 5 &&
+             data.pnlUsd is number &&
+             data.pnlUsd >= -100000000 &&
+             data.pnlUsd <= 100000000 &&
+             data.note is string &&
+             data.note.size() <= 200;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'cashBalanceUsd', 'openMarket24x7',
+                         'highRiskMode', 'xp', 'completedLessonIds', 'claimedQuizIds',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'cashBalanceUsd', 'openMarket24x7',
+                         'highRiskMode', 'xp', 'completedLessonIds', 'claimedQuizIds',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       isValidUserAccount(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserAccount(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'cashBalanceUsd', 'openMarket24x7',
+                         'highRiskMode', 'xp', 'completedLessonIds', 'claimedQuizIds', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /holdings/{symbol} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(symbol);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(symbol) &&
+                         incoming().keys().hasAll([
+                           'userId', 'symbol', 'shares', 'avgCostUsd',
+                           'leverage', 'marginUsedUsd', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'symbol', 'shares', 'avgCostUsd',
+                           'leverage', 'marginUsedUsd', 'stopLossPct', 'takeProfitPct',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp &&
+                         incoming().updatedAt <= request.time &&
+                         isValidHolding(incoming(), userId, symbol);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(symbol) &&
+                         isValidHolding(incoming(), userId, symbol) &&
+                         incoming().userId == existing().userId &&
+                         incoming().symbol == existing().symbol &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt is timestamp &&
+                         incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'shares', 'avgCostUsd', 'leverage', 'marginUsedUsd',
+                           'stopLossPct', 'takeProfitPct', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(symbol);
+      }
+
+      match /trades/{tradeId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(tradeId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(tradeId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'symbol', 'actionType', 'shares', 'priceUsd',
+                           'totalUsd', 'leverage', 'pnlUsd', 'note', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'symbol', 'actionType', 'shares', 'priceUsd',
+                           'totalUsd', 'leverage', 'pnlUsd', 'note', 'createdAt'
+                         ]) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         isValidTradeRecord(incoming(), userId);
+
+        allow update: if false;
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(tradeId);
+      }
+    }
+  }
+}

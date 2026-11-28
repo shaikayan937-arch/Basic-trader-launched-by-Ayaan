@@ -1,0 +1,204 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated user's paper trading wallet, preferences, and academy progress.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the trader."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Trader display name."
+        },
+        "cashBalanceUsd": {
+          "type": "number",
+          "description": "Available fake USD cash balance."
+        },
+        "openMarket24x7": {
+          "type": "boolean",
+          "description": "Whether 24/7 practice trading is enabled outside 9:30 AM - 9:30 PM."
+        },
+        "highRiskMode": {
+          "type": "boolean",
+          "description": "Whether High Risk 2.5x volatility mode is active."
+        },
+        "xp": {
+          "type": "integer",
+          "description": "Academy & trading experience points."
+        },
+        "completedLessonIds": {
+          "type": "array",
+          "description": "Completed academy lesson IDs."
+        },
+        "claimedQuizIds": {
+          "type": "array",
+          "description": "Quiz question IDs whose $250 bonus was claimed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "cashBalanceUsd",
+        "openMarket24x7",
+        "highRiskMode",
+        "xp",
+        "completedLessonIds",
+        "claimedQuizIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Holding": {
+      "title": "Holding",
+      "description": "An active stock position held by the trader, including margin and optional SL/TP thresholds.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "NSE stock symbol."
+        },
+        "shares": {
+          "type": "number",
+          "description": "Number of shares held."
+        },
+        "avgCostUsd": {
+          "type": "number",
+          "description": "Weighted average entry price in USD."
+        },
+        "leverage": {
+          "type": "integer",
+          "description": "Position leverage multiplier (1 to 5)."
+        },
+        "marginUsedUsd": {
+          "type": "number",
+          "description": "Cash margin locked in this position."
+        },
+        "stopLossPct": {
+          "type": "number",
+          "description": "Optional Stop-Loss percentage trigger."
+        },
+        "takeProfitPct": {
+          "type": "number",
+          "description": "Optional Take-Profit percentage trigger."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "symbol",
+        "shares",
+        "avgCostUsd",
+        "leverage",
+        "marginUsedUsd",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TradeRecord": {
+      "title": "TradeRecord",
+      "description": "Historical log of executed buys, sells, stop-losses, take-profits, liquidations, and quiz bonuses.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Stock symbol or ACADEMY."
+        },
+        "actionType": {
+          "type": "string",
+          "enum": ["BUY", "SELL", "STOP_LOSS", "TAKE_PROFIT", "LIQUIDATED", "QUIZ_BONUS"]
+        },
+        "shares": {
+          "type": "number",
+          "description": "Shares traded."
+        },
+        "priceUsd": {
+          "type": "number",
+          "description": "Execution price in USD."
+        },
+        "totalUsd": {
+          "type": "number",
+          "description": "Total notional USD value."
+        },
+        "leverage": {
+          "type": "integer",
+          "description": "Leverage used (1 to 5)."
+        },
+        "pnlUsd": {
+          "type": "number",
+          "description": "Realized profit or loss in USD."
+        },
+        "note": {
+          "type": "string",
+          "description": "Short execution summary note."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "symbol",
+        "actionType",
+        "shares",
+        "priceUsd",
+        "totalUsd",
+        "leverage",
+        "pnlUsd",
+        "note",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserAccount"
+      },
+      "description": "User's paper trading account document."
+    },
+    "/users/{userId}/holdings/{symbol}": {
+      "schema": {
+        "$ref": "#/entities/Holding"
+      },
+      "description": "User's active equity positions."
+    },
+    "/users/{userId}/trades/{tradeId}": {
+      "schema": {
+        "$ref": "#/entities/TradeRecord"
+      },
+      "description": "User's trade execution ledger."
+    }
+  }
+}

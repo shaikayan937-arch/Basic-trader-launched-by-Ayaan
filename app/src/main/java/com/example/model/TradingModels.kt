@@ -91,7 +91,7 @@ data class HoldingUi(
 }
 
 data class TradeRecordUi(
-    val id: Long,
+    val id: String,
     val symbol: String,
     val actionType: String, // BUY, SELL, STOP_LOSS, TAKE_PROFIT, LIQUIDATED, QUIZ_BONUS
     val shares: Double,

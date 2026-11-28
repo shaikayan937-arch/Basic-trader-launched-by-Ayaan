@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.PieChart
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.School
@@ -41,24 +42,33 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.data.local.TradingDatabase
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.network.IndianMarketService
 import com.example.data.repository.TradingRepository
 import com.example.ui.TradingViewModel
+import com.example.ui.auth.AuthScreen
+import com.example.ui.auth.authStateFlow
+import com.example.ui.auth.signOutUser
 import com.example.ui.components.TradeBottomSheet
 import com.example.ui.screens.LearnScreen
 import com.example.ui.screens.MarketScreen
@@ -66,30 +76,56 @@ import com.example.ui.screens.PortfolioScreen
 import com.example.ui.screens.SplashScreen
 import com.example.ui.theme.BasicTraderTheme
 import com.example.ui.theme.EmeraldPrimary
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val database = TradingDatabase.getInstance(applicationContext)
-        val repository = TradingRepository(
-            dao = database.tradingDao(),
-            marketService = IndianMarketService()
-        )
-        val factory = TradingViewModel.Factory(repository)
-
         setContent {
             BasicTraderTheme {
                 var showSplash by rememberSaveable { mutableStateOf(true) }
-                val viewModel: TradingViewModel = viewModel(factory = factory)
-
                 if (showSplash) {
                     SplashScreen(onFinished = { showSplash = false })
                 } else {
-                    BasicTraderAppShell(viewModel = viewModel)
+                    AppNavigation()
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun AppNavigation() {
+    val auth = Firebase.auth
+    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    val user = currentUser
+
+    if (user == null) {
+        AuthScreen(onAuthSuccess = {})
+    } else {
+        key(user.uid) {
+            val viewModel: TradingViewModel = viewModel(
+                key = user.uid,
+                factory = viewModelFactory {
+                    initializer {
+                        val app = checkNotNull(this[APPLICATION_KEY]) {
+                            "APPLICATION_KEY missing from CreationExtras"
+                        }
+                        val databaseId = app.getString(R.string.firestore_database_id)
+                        val db = FirebaseFirestore.getInstance(databaseId)
+                        val repository = TradingRepository(
+                            db = db,
+                            marketService = IndianMarketService()
+                        )
+                        TradingViewModel(repository = repository, currentUserId = user.uid)
+                    }
+                }
+            )
+            BasicTraderAppShell(viewModel = viewModel)
         }
     }
 }
@@ -111,14 +147,23 @@ fun BasicTraderAppShell(viewModel: TradingViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val selectedStockSymbol by viewModel.selectedTradeStockSymbol.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     var showResetDialog by remember { mutableStateOf(false) }
+    var showSignOutDialog by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
         viewModel.snackbarEvents.collect { message ->
             snackbarHostState.showSnackbar(message)
         }
+    }
+
+    LaunchedEffect(state.syncError) {
+        state.syncError?.let { snackbarHostState.showSnackbar(it) }
     }
 
     if (selectedTabIndex != 0) {
@@ -166,6 +211,15 @@ fun BasicTraderAppShell(viewModel: TradingViewModel) {
                             Icon(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = "Reset $10,000 paper wallet"
+                            )
+                        }
+                        IconButton(
+                            onClick = { showSignOutDialog = true },
+                            modifier = Modifier.testTag("sign_out_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Logout,
+                                contentDescription = "Sign out"
                             )
                         }
                     }
@@ -287,6 +341,32 @@ fun BasicTraderAppShell(viewModel: TradingViewModel) {
             },
             dismissButton = {
                 TextButton(onClick = { showResetDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showSignOutDialog) {
+        AlertDialog(
+            onDismissRequest = { showSignOutDialog = false },
+            title = { Text("Sign Out?") },
+            text = {
+                Text("Your $10,000 paper portfolio and trade history stay safely saved in your Google account.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSignOutDialog = false
+                        signOutUser(credentialManager, scope)
+                    },
+                    modifier = Modifier.testTag("confirm_sign_out_button")
+                ) {
+                    Text("Sign Out")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSignOutDialog = false }) {
                     Text("Cancel")
                 }
             }

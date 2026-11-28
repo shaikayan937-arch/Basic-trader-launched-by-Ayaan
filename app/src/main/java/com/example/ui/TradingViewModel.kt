@@ -1,9 +1,11 @@
 package com.example.ui
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.example.data.local.AccountEntity
+import com.example.data.remote.HoldingDoc
+import com.example.data.remote.UserAccountDoc
 import com.example.data.repository.TradingRepository
 import com.example.model.HoldingUi
 import com.example.model.MarketIndex
@@ -13,6 +15,8 @@ import com.example.model.SortMode
 import com.example.model.StockQuote
 import com.example.model.TradeRecordUi
 import com.example.model.TraderRank
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +24,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
@@ -50,11 +55,13 @@ data class TradingUiState(
     val selectedSector: String = "All",
     val sortMode: SortMode = SortMode.DEFAULT,
     val liveDataStatus: String = "Connecting NSE Live...",
-    val isFetchingLive: Boolean = false
+    val isFetchingLive: Boolean = false,
+    val syncError: String? = null
 )
 
 class TradingViewModel(
-    private val repository: TradingRepository
+    private val repository: TradingRepository,
+    private val currentUserId: String
 ) : ViewModel() {
 
     private val searchQuery = MutableStateFlow("")
@@ -86,22 +93,40 @@ class TradingViewModel(
     }
 
     val uiState: StateFlow<TradingUiState> = combine(
-        repository.accountFlow,
-        repository.holdingsFlow,
-        repository.tradeHistoryFlow,
+        repository.observeAccount(currentUserId),
+        repository.observeHoldings(currentUserId),
+        repository.observeTradeHistory(currentUserId),
         marketMetaFlow,
         filterFlow
-    ) { account, holdingEntities, history, marketMeta, filters ->
-        buildUiState(account, holdingEntities, history, marketMeta, filters)
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = TradingUiState()
-    )
+    ) { account, holdingDocs, history, marketMeta, filters ->
+        buildUiState(account, holdingDocs, history, marketMeta, filters)
+    }
+        .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            val rootError = firestoreError ?: error
+            Log.w(TAG, "Error observing Firestore trading state", rootError)
+            emit(
+                TradingUiState(
+                    allStocks = repository.stocks.value,
+                    filteredStocks = repository.stocks.value,
+                    indices = repository.indices.value,
+                    syncError = rootError.localizedMessage ?: "Cloud sync error"
+                )
+            )
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = TradingUiState()
+        )
 
     init {
         viewModelScope.launch {
-            repository.ensureInitialized()
+            repository.ensureAccountInitialized(currentUserId)
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Account sync failed") }
             repository.refreshLiveMarketQuotes()
         }
 
@@ -109,7 +134,7 @@ class TradingViewModel(
         viewModelScope.launch {
             while (isActive) {
                 delay(2_000L)
-                repository.simulateMarketTick()
+                repository.simulateMarketTick(currentUserId)
             }
         }
 
@@ -130,15 +155,15 @@ class TradingViewModel(
     }
 
     private fun buildUiState(
-        account: AccountEntity,
-        holdingEntities: List<com.example.data.local.HoldingEntity>,
+        account: UserAccountDoc,
+        holdingDocs: List<HoldingDoc>,
         history: List<TradeRecordUi>,
         marketMeta: MarketMeta,
         filters: FilterParams
     ): TradingUiState {
         val stockMap = marketMeta.stocks.associateBy { it.symbol }
 
-        val holdingsUi = holdingEntities.mapNotNull { entity ->
+        val holdingsUi = holdingDocs.mapNotNull { entity ->
             val stock = stockMap[entity.symbol] ?: return@mapNotNull null
             HoldingUi(
                 symbol = entity.symbol,
@@ -146,7 +171,7 @@ class TradingViewModel(
                 sector = stock.sector,
                 shares = entity.shares,
                 avgCostUsd = entity.avgCostUsd,
-                leverage = entity.leverage,
+                leverage = entity.leverage.toInt().coerceIn(1, 5),
                 marginUsedUsd = entity.marginUsedUsd,
                 stopLossPct = entity.stopLossPct,
                 takeProfitPct = entity.takeProfitPct,
@@ -180,7 +205,7 @@ class TradingViewModel(
             }
 
         val scheduledOpen = repository.isScheduledMarketOpen()
-        val openNow = account.is24x7MarketOpen || scheduledOpen
+        val openNow = account.openMarket24x7 || scheduledOpen
 
         return TradingUiState(
             cashBalanceUsd = account.cashBalanceUsd,
@@ -189,14 +214,14 @@ class TradingViewModel(
             totalUnrealizedPnlUsd = totalUnrealizedPnl,
             totalAccountEquityUsd = totalEquity,
             totalPnlFromStartUsd = totalPnlFromStart,
-            is24x7MarketOpen = account.is24x7MarketOpen,
+            is24x7MarketOpen = account.openMarket24x7,
             isScheduledMarketOpen = scheduledOpen,
             isMarketOpenNow = openNow,
             riskMode = if (account.highRiskMode) RiskMode.HIGH_RISK else RiskMode.BALANCED,
-            xp = account.xp,
-            traderRank = TraderRank.fromXp(account.xp),
-            completedLessonIds = account.completedLessonsCsv.split(",").filter { it.isNotBlank() }.toSet(),
-            claimedQuizIds = account.claimedQuizIdsCsv.split(",").filter { it.isNotBlank() }.toSet(),
+            xp = account.xp.toInt(),
+            traderRank = TraderRank.fromXp(account.xp.toInt()),
+            completedLessonIds = account.completedLessonIds.toSet(),
+            claimedQuizIds = account.claimedQuizIds.toSet(),
             indices = marketMeta.indices,
             allStocks = marketMeta.stocks,
             filteredStocks = filtered,
@@ -240,19 +265,25 @@ class TradingViewModel(
 
     fun toggle24x7Market(enabled: Boolean) {
         viewModelScope.launch {
-            repository.toggle24x7Market(enabled)
-            _snackbarEvents.tryEmit(
-                if (enabled) "24/7 Open Market enabled" else "Switched to 9:30 AM – 9:30 PM schedule"
-            )
+            repository.toggle24x7Market(currentUserId, enabled)
+                .onSuccess {
+                    _snackbarEvents.tryEmit(
+                        if (enabled) "24/7 Open Market enabled" else "Switched to 9:30 AM – 9:30 PM schedule"
+                    )
+                }
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to update market mode") }
         }
     }
 
     fun toggleRiskMode(highRisk: Boolean) {
         viewModelScope.launch {
-            repository.toggleHighRiskMode(highRisk)
-            _snackbarEvents.tryEmit(
-                if (highRisk) "High Risk 2.5x Volatility enabled!" else "Balanced Volatility mode enabled"
-            )
+            repository.toggleHighRiskMode(currentUserId, highRisk)
+                .onSuccess {
+                    _snackbarEvents.tryEmit(
+                        if (highRisk) "High Risk 2.5x Volatility enabled!" else "Balanced Volatility mode enabled"
+                    )
+                }
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to update risk mode") }
         }
     }
 
@@ -264,36 +295,41 @@ class TradingViewModel(
         takeProfitPct: Double?
     ) {
         viewModelScope.launch {
-            val result = repository.executeBuy(symbol, marginUsd, leverage, stopLossPct, takeProfitPct)
-            _snackbarEvents.tryEmit(result.message)
+            repository.executeBuy(currentUserId, symbol, marginUsd, leverage, stopLossPct, takeProfitPct)
+                .onSuccess { _snackbarEvents.tryEmit(it.message) }
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Trade failed") }
         }
     }
 
     fun sellStock(symbol: String, dollarAmountUsd: Double, sellAll: Boolean = false) {
         viewModelScope.launch {
-            val result = repository.executeSell(symbol, dollarAmountUsd, sellAll)
-            _snackbarEvents.tryEmit(result.message)
+            repository.executeSell(currentUserId, symbol, dollarAmountUsd, sellAll)
+                .onSuccess { _snackbarEvents.tryEmit(it.message) }
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Sell failed") }
         }
     }
 
     fun markLessonCompleted(lessonId: String, xpReward: Int) {
         viewModelScope.launch {
-            repository.markLessonCompleted(lessonId, xpReward)
-            _snackbarEvents.tryEmit("Lesson completed! +$xpReward XP earned")
+            repository.markLessonCompleted(currentUserId, lessonId, xpReward)
+                .onSuccess { _snackbarEvents.tryEmit("Lesson completed! +$xpReward XP earned") }
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to save lesson") }
         }
     }
 
     fun claimQuizReward(questionId: String) {
         viewModelScope.launch {
-            val result = repository.claimQuizReward(questionId)
-            _snackbarEvents.tryEmit(result.message)
+            repository.claimQuizReward(currentUserId, questionId)
+                .onSuccess { _snackbarEvents.tryEmit(it.message) }
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to claim reward") }
         }
     }
 
     fun resetWallet() {
         viewModelScope.launch {
-            val result = repository.resetWallet()
-            _snackbarEvents.tryEmit(result.message)
+            repository.resetWallet(currentUserId)
+                .onSuccess { _snackbarEvents.tryEmit(it.message) }
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to reset wallet") }
         }
     }
 
@@ -311,10 +347,17 @@ class TradingViewModel(
         val sort: SortMode
     )
 
-    class Factory(private val repository: TradingRepository) : ViewModelProvider.Factory {
+    class Factory(
+        private val repository: TradingRepository,
+        private val currentUserId: String
+    ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return TradingViewModel(repository) as T
+            return TradingViewModel(repository, currentUserId) as T
         }
+    }
+
+    private companion object {
+        const val TAG = "TradingViewModel"
     }
 }
