@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Basic Trader</string>
+    <string name="launched_by">Launched by AYAAN</string>
+    <string name="tagline_splash">$10,000 PAPER TRADING • INDIA</string>
+    <string name="nav_market">Market</string>
+    <string name="nav_portfolio">Portfolio</string>
+    <string name="nav_learn">Learn</string>
+</resources>

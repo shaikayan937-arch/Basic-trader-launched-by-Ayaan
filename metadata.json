@@ -1,0 +1,6 @@
+{
+  "name": "Basic Trader",
+  "description": "Paper trading game for the Indian stock market with $10,000 fake money, live market quotes, higher-risk volatility & leverage tools, 9:30 AM–9:30 PM & 24/7 open market modes, and a beginner trading academy.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
